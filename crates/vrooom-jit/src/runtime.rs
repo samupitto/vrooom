@@ -750,6 +750,10 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         "vrooom_ray_query_init_quad",
         crate::rt::vrooom_ray_query_init_quad as *const u8,
     ),
+    (
+        "vrooom_copy_memory_sized",
+        vrooom_copy_memory_sized as *const u8,
+    ),
     #[cfg(feature = "hardened")]
     (
         "vrooom_hardened_check_bda",
@@ -925,6 +929,47 @@ pub use hardened_reg::{
     unregister_as_ranges_in, unregister_device_memory_range, validate_as_ptr,
     validate_device_addr_range,
 };
+
+/// `OpCopyMemorySized` for one invocation. Each pointer may touch `[lo, hi)`, where a device
+/// address has no bounds and passes `0..u64::MAX`. As with a robust load and store of the same
+/// range, bytes past the target bounds are discarded and bytes past the source bounds read as
+/// zero. Under `hardened`, a device address range outside the live allocations is out of
+/// bounds as a whole.
+pub extern "C" fn vrooom_copy_memory_sized(
+    dst: u64,
+    dst_lo: u64,
+    dst_hi: u64,
+    src: u64,
+    src_lo: u64,
+    src_hi: u64,
+    len: u64,
+) {
+    if len == 0 {
+        return;
+    }
+    let room = |addr: u64, lo: u64, hi: u64| {
+        if addr == 0 || addr < lo {
+            return 0;
+        }
+        #[cfg(feature = "hardened")]
+        if hi == u64::MAX && !validate_device_addr_range(addr, len) {
+            return 0;
+        }
+        hi.saturating_sub(addr)
+    };
+    let dst_len = len.min(room(dst, dst_lo, dst_hi));
+    if dst_len == 0 {
+        return;
+    }
+    let src_len = dst_len.min(room(src, src_lo, src_hi));
+    if src_len != 0 {
+        // `copy`, not `copy_nonoverlapping`: SPIR-V does not forbid overlapping ranges.
+        unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, src_len as usize) };
+    }
+    unsafe {
+        core::ptr::write_bytes((dst + src_len) as *mut u8, 0, (dst_len - src_len) as usize);
+    }
+}
 
 #[cfg(feature = "hardened")]
 pub extern "C" fn vrooom_hardened_check_bda(addr: u64, size: u64) -> u64 {

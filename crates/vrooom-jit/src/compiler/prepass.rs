@@ -659,8 +659,13 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
         | Op::ControlBarrier
         | Op::MemoryBarrier
         | Op::LifetimeStart
-        | Op::LifetimeStop
-        | Op::CopyMemorySized => return false,
+        | Op::LifetimeStop => return false,
+        Op::CopyMemorySized => {
+            if ops.len() < 3 {
+                return false;
+            }
+            out.extend(0..3);
+        }
         Op::ImageFetch | Op::ImageRead | Op::ImageSparseFetch | Op::ImageSparseRead => {
             if ops.len() < 4 {
                 return false;
@@ -2493,7 +2498,8 @@ pub(super) fn callee_is_side_effect_free(spv: &SpirvModule, func_id: u32, visite
                         return false;
                     }
                 }
-                Op::DemoteToHelperInvocation
+                Op::CopyMemorySized
+                | Op::DemoteToHelperInvocation
                 | Op::EmitVertex
                 | Op::EndPrimitive
                 | Op::EmitStreamVertex
@@ -2596,7 +2602,8 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             id_to_inst.insert(rid, idx);
         }
         match inst.op {
-            Op::DemoteToHelperInvocation
+            Op::CopyMemorySized
+            | Op::DemoteToHelperInvocation
             | Op::ImageWrite
             | Op::AtomicLoad
             | Op::AtomicStore
@@ -3304,7 +3311,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                                     }
                                 }
                             }
-                            Op::Store => {
+                            Op::Store | Op::CopyMemorySized => {
                                 if inst
                                     .operands
                                     .first()

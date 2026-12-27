@@ -2978,6 +2978,100 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
+    /// `OpCopyMemorySized`: a byte copy whose length is a value operand that may differ per lane.
+    pub(super) fn emit_copy_memory_sized(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+        let fail = |why: &str| CompileError::Unsupported(format!("OpCopyMemorySized: {why}"));
+        let &[dst_id, src_id, size_id, ref memory_operands @ ..] = inst.operands.as_slice() else {
+            return Err(fail("missing operands"));
+        };
+        let size_width = match self.value_type_id(size_id).and_then(|t| self.spv.types.get(&t)) {
+            Some(&SpirvType::Int { width, .. }) => width,
+            _ => return Err(fail("Size must be an integer scalar")),
+        };
+        // Parity with `OpCopyMemory`: a byte copy must not move the raw
+        // representation of a first-class pointer, whose bounds companion
+        // would be lost.
+        for ptr_id in [dst_id, src_id] {
+            if let Some(ty) = self.value_type_id(ptr_id) {
+                if let Some(&SpirvType::Pointer { pointee_ty, .. }) = self.spv.types.get(&ty) {
+                    if self.type_contains_non_bda_ptr(pointee_ty) {
+                        return Err(fail(
+                            "pointee type contains a non-PhysicalStorageBuffer pointer",
+                        ));
+                    }
+                }
+            }
+        }
+        let dst_ptr = self.resolve_ptr(dst_id)?;
+        let src_ptr = self.resolve_ptr(src_id)?;
+        if matches!(
+            dst_ptr,
+            PtrVal::PushConstant { .. } | PtrVal::Buffer { is_readonly_ubo: true, .. }
+        ) {
+            return Err(fail("target storage class is read-only"));
+        }
+        let mut range = |ptr: &PtrVal| {
+            if !matches!(
+                ptr,
+                PtrVal::Buffer { .. }
+                    | PtrVal::PushConstant { .. }
+                    | PtrVal::Workgroup { .. }
+                    | PtrVal::RawAddr { is_image: false, .. }
+            ) {
+                return Err(fail("pointer storage class has no byte-addressable backing"));
+            }
+            let (addr, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(ptr)?;
+            let (lo, hi) = bounds.unwrap_or_else(|| {
+                let lo = self.fb.ins().iconst(types::I64, 0);
+                let hi = self.fb.ins().iconst(types::I64, -1);
+                ([lo; 4], [hi; 4])
+            });
+            Ok((addr, lo, hi))
+        };
+        let (dst, dst_lo, dst_hi) = range(&dst_ptr)?;
+        let (src, src_lo, src_hi) = range(&src_ptr)?;
+
+        let size = self.eval_val(size_id)?.as_components();
+        let exec = self.fb.use_var(self.exec_mask_var);
+        let mask = if self.stage == CompileStage::Fragment {
+            let live = self.fb.use_var(self.fs_live_mask_var);
+            self.fb.ins().band(exec, live)
+        } else {
+            exec
+        };
+        // Same conservative ordering as `OpCopyMemory` when any memory operand is present.
+        if !memory_operands.is_empty() {
+            self.fb.ins().fence();
+        }
+        let zero = self.fb.ins().iconst(types::I64, 0);
+        for lane in 0..4 {
+            // A run-time Size is unsigned whatever the signedness of its type. Narrow integers
+            // live sign- or zero-extended in 32-bit lanes, so keep only their own bits.
+            let len = if size_width == 64 {
+                size[lane]
+            } else {
+                let narrow = self.fb.ins().extractlane(size[0], lane as u8);
+                let wide = self.fb.ins().uextend(types::I64, narrow);
+                if size_width < 32 {
+                    self.fb.ins().band_imm_u(wide, (1i64 << size_width) - 1)
+                } else {
+                    wide
+                }
+            };
+            let lane_mask = self.fb.ins().extractlane(mask, lane as u8);
+            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, lane_mask, 0);
+            let len = self.fb.ins().select(active, len, zero);
+            self.fb.ins().call(
+                self.math.copy_memory_sized,
+                &[dst[lane], dst_lo[lane], dst_hi[lane], src[lane], src_lo[lane], src_hi[lane], len],
+            );
+        }
+        if !memory_operands.is_empty() {
+            self.fb.ins().fence();
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_store_to_ptr(&mut self, ptr: PtrVal, comps: &[Value]) -> Result<(), CompileError> {
         match ptr {
             PtrVal::Local {
